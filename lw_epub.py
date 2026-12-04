@@ -13,8 +13,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import ipaddress
 import io
 import re
+import socket
 import sys
 import time
 import uuid
@@ -50,13 +52,19 @@ FF_HEADERS = {
 }
 
 # Formats most e-readers display. Anything else is converted to PNG if Pillow
-# is installed, or left as a remote link if not.
+# is installed, or left as a remote link if not. SVG is deliberately absent: it
+# is an active-content format (it can carry scripts), and image bytes are never
+# sanitized, so serving SVG through the Pillow re-encode keeps the book static.
 READER_IMAGE_TYPES = {
     "image/jpeg": "jpg",
     "image/png": "png",
     "image/gif": "gif",
-    "image/svg+xml": "svg",
 }
+
+# Bounds for every downloaded response (bodies are streamed and metered).
+MAX_BODY_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_SECONDS = 120.0
+MAX_REDIRECTS = 5
 
 SEQUENCE_QUERY = """
 query Sequence($id: String) {
@@ -105,6 +113,24 @@ pre, code { font-family: monospace; white-space: pre-wrap; }
 """
 
 
+def _assert_public_http_url(url: str) -> None:
+    """Refuse http(s) URLs whose host resolves to a non-public address, so
+    fetched remote content cannot steer this tool at internal network targets.
+    Applies to every request, including each redirect hop."""
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ValueError(f"not an http(s) URL: {url}")
+    try:
+        infos = socket.getaddrinfo(p.hostname, None)
+    except OSError as e:
+        raise ValueError(f"cannot resolve host of {url}: {e}") from e
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            raise ValueError(f"refusing request to non-public host {ip} ({url})")
+
+
 @dataclass
 class Session:
     """HTTP session with retries and backoff, shared by all workers."""
@@ -117,27 +143,63 @@ class Session:
         self.http.headers["User-Agent"] = USER_AGENT
 
     def request(self, method: str, url: str, **kw) -> requests.Response:
+        _assert_public_http_url(url)
+        kw.setdefault("allow_redirects", False)
+        kw.setdefault("stream", True)
+        redirects = 0
         wait = 2.0
         for attempt in range(self.retries + 1):
             if self.delay:
                 time.sleep(self.delay)
             try:
-                r = self.http.request(method, url, timeout=60, **kw)
+                while True:
+                    r = self.http.request(method, url, timeout=60, **kw)
+                    if r.status_code in (301, 302, 303, 307, 308) and "Location" in r.headers:
+                        if redirects >= MAX_REDIRECTS:
+                            r.close()
+                            raise RuntimeError(f"too many redirects: {url}")
+                        redirects += 1
+                        url = urljoin(url, r.headers["Location"])
+                        _assert_public_http_url(url)
+                        continue
+                    break
             except requests.RequestException:
                 if attempt == self.retries:
                     raise
             else:
                 if r.status_code not in (429, 500, 502, 503, 504):
                     r.raise_for_status()
-                    return r
+                    return self._bounded(r, url)
                 if attempt == self.retries:
                     r.raise_for_status()
+                r.close()
                 retry_after = r.headers.get("Retry-After", "")
                 if retry_after.isdigit():
                     wait = max(wait, float(retry_after))
             time.sleep(wait)
             wait = min(wait * 2, 120)
         raise RuntimeError("unreachable")
+
+    def _bounded(self, r: requests.Response, url: str) -> requests.Response:
+        """Read a streamed body with a hard size cap and a total time budget
+        (the socket timeout only bounds single reads, not whole transfers)."""
+        declared = r.headers.get("Content-Length", "")
+        if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            r.close()
+            raise RuntimeError(f"{url}: response too large ({declared} bytes)")
+        chunks, total, start = [], 0, time.monotonic()
+        for chunk in r.iter_content(64 * 1024):
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                r.close()
+                raise RuntimeError(f"{url}: response exceeds {MAX_BODY_BYTES} bytes")
+            if time.monotonic() - start > MAX_TOTAL_SECONDS:
+                r.close()
+                raise RuntimeError(f"{url}: response exceeded {MAX_TOTAL_SECONDS}s")
+            chunks.append(chunk)
+        r._content = b"".join(chunks)
+        r._content_consumed = True
+        return r
 
     def graphql(self, query: str, variables: dict) -> dict:
         r = self.request("POST", API, json={"query": query, "variables": variables})
@@ -271,6 +333,32 @@ def fetch_image(session: Session, url: str) -> Image | None:
 JUNK = (".sharedaddy, .jp-relatedposts, .subscription-widget-wrap, .subscription-widget-wrap-editor, "
         ".button-wrapper, .image-link-expand, .post-comments")
 
+# Tags and attributes allowed in fetched post HTML. Fetched pages are
+# untrusted and this is the only sanitizer between them and the generated
+# EPUB, so everything outside these sets is dropped: event-handler and style
+# attributes never survive, and only http(s)/same-document URLs are kept.
+ALLOWED_TAGS = {
+    "a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "dd",
+    "del", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3",
+    "h4", "h5", "h6", "hr", "i", "img", "li", "mark", "ol", "p", "pre", "q",
+    "s", "small", "span", "strong", "sub", "sup", "table", "tbody", "td",
+    "tfoot", "th", "thead", "tr", "u", "ul",
+}
+ALLOWED_ATTRS = {
+    "a": {"href", "title"},
+    "img": {"src", "alt", "title", "width", "height"},
+    "td": {"colspan", "rowspan"},
+    "th": {"colspan", "rowspan"},
+}
+_SAFE_SCHEMES = ("http", "https", "")
+
+
+def _safe_url(url: str) -> str | None:
+    """Only http(s) and same-document links; drops javascript:, data:, file:, ..."""
+    if urlparse(url or "").scheme.lower() not in _SAFE_SCHEMES:
+        return None
+    return url
+
 
 def clean_post_html(raw: str, base: str = SITE) -> BeautifulSoup:
     soup = BeautifulSoup(raw or "", "html.parser")
@@ -278,12 +366,29 @@ def clean_post_html(raw: str, base: str = SITE) -> BeautifulSoup:
         tag.decompose()
     for tag in soup.select(JUNK):
         tag.decompose()
+    for tag in soup.find_all(True):
+        if tag.name not in ALLOWED_TAGS:
+            tag.decompose()
+            continue
+        allowed = ALLOWED_ATTRS.get(tag.name, set()) | {"id"}  # id: footnote anchors
+        for attr in list(tag.attrs):
+            lower = attr.lower()
+            if lower.startswith("on") or lower in ("style", "srcset", "sizes",
+                                                   "formaction", "xlink:href"):
+                del tag.attrs[attr]
+            elif attr not in allowed:
+                del tag.attrs[attr]
+        for url_attr in ("href", "src"):
+            if url_attr in tag.attrs and _safe_url(tag[url_attr]) is None:
+                del tag.attrs[url_attr]
     # Absolute links so they still work from inside the book; anchors whose
     # target is in the post (footnotes) stay relative so they jump within it.
     ids = {t["id"] for t in soup.find_all(id=True)}
     for a in soup.find_all("a", href=True):
         if not (a["href"].startswith("#") and a["href"][1:] in ids):
             a["href"] = urljoin(base, a["href"])
+            if _safe_url(urlparse(a["href"]).scheme) is None:
+                del a["href"]
     return soup
 
 
