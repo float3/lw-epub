@@ -441,20 +441,71 @@ def strip_tags(s: str) -> str:
     return BeautifulSoup(s or "", "html.parser").get_text(strip=True)
 
 
+def _wp_host(url: str) -> str:
+    host = urlparse(url).netloc
+    return host[4:] if host.startswith("www.") else host
+
+
 def wp_posts_api(url: str) -> str:
     """REST endpoint listing posts for a WordPress site (wp.com or self-hosted)."""
-    u = urlparse(url)
-    host = u.netloc[4:] if u.netloc.startswith("www.") else u.netloc
+    host = _wp_host(url)
     if host.endswith(".wordpress.com"):
         return f"https://public-api.wordpress.com/wp/v2/sites/{host}/posts"
-    return f"{u.scheme}://{u.netloc}/wp-json/wp/v2/posts"
+    return f"{urlparse(url).scheme}://{urlparse(url).netloc}/wp-json/wp/v2/posts"
+
+
+def _norm_wp_post(p: dict) -> dict:
+    """Normalize a wp.com REST v1.1 post to the wp/v2 shape."""
+    if isinstance(p.get("title"), dict):
+        return p
+    author = p.get("author") or {}
+    return {
+        "slug": p.get("slug"),
+        "link": p.get("link") or p.get("URL"),
+        "date": p.get("date"),
+        "title": {"rendered": p.get("title") or ""},
+        "content": {"rendered": p.get("content") or ""},
+        "_embedded": {"author": [{"name": author.get("name") or author.get("login") or ""}]},
+    }
+
+
+def _wp_list(session: Session, url: str, kind: str, params: dict) -> list:
+    """All posts or pages of a WordPress site, following pagination. Uses the
+    v1.1 API for wordpress.com blogs (their wp/v2 endpoint hides most posts)."""
+    host = _wp_host(url)
+    if host.endswith(".wordpress.com"):
+        api = f"https://public-api.wordpress.com/rest/v1.1/sites/{host}/{kind}"
+        params = {k: v for k, v in params.items() if k in ("slug", "search")}
+        out, offset = [], 0
+        while True:
+            d = session.request("GET", api, params={**params, "number": 100, "offset": offset}).json()
+            posts = [_norm_wp_post(p) for p in d.get("posts", [])]
+            if not posts:
+                break
+            out.extend(posts)
+            if len(out) >= int(d.get("found", 0)) or len(posts) < 100:
+                break
+            offset += 100
+        return out
+    api = wp_posts_api(url).replace("/posts", f"/{kind}")
+    params = {**params, "per_page": 100, "_embed": "author"}
+    out, page_no = [], 1
+    while True:
+        d = session.request("GET", api, params={**params, "page": page_no}).json()
+        if not isinstance(d, list) or not d:
+            break
+        out.extend(d)
+        if len(d) < 100:
+            break
+        page_no += 1
+    return out
 
 
 def _wp_site_name(session: Session, url: str) -> str:
     """The site's own title from the WordPress REST root (e.g. the blog name)."""
     u = urlparse(url)
     host = u.netloc[4:] if u.netloc.startswith("www.") else u.netloc
-    root = (f"https://public-api.wordpress.com/wp/v2/sites/{host}"
+    root = (f"https://public-api.wordpress.com/rest/v1.1/sites/{host}"
             if host.endswith(".wordpress.com") else f"{u.scheme}://{u.netloc}/wp-json")
     try:
         return strip_tags(session.request("GET", root).json().get("name") or "")
@@ -464,18 +515,7 @@ def _wp_site_name(session: Session, url: str) -> str:
 
 def wp_query_posts(session: Session, url: str, params: dict) -> list:
     """All posts matching params, following pagination."""
-    api = wp_posts_api(url)
-    params = {**params, "per_page": 100, "_embed": "author"}
-    out, page = [], 1
-    while True:
-        d = session.request("GET", api, params={**params, "page": page}).json()
-        if not isinstance(d, list) or not d:
-            break
-        out.extend(d)
-        if len(d) < 100:
-            break
-        page += 1
-    return out
+    return _wp_list(session, url, "posts", params)
 
 
 def wp_post(post: dict, url: str) -> Post:
@@ -515,18 +555,11 @@ def _wp_path_key(path: str) -> tuple[str, int] | None:
 
 def _wp_all(session: Session, url: str) -> list:
     """Every post and page of a WordPress site, following pagination."""
-    out = list(wp_query_posts(session, url, {}))
-    api = wp_posts_api(url).replace("/posts", "/pages")
-    page_no = 1
-    while True:
-        d = session.request("GET", api, params={"per_page": 100, "page": page_no, "_embed": "author"}).json()
-        if not isinstance(d, list) or not d:
-            break
-        out.extend(d)
-        if len(d) < 100:
-            break
-        page_no += 1
-    return out
+    try:
+        pages = _wp_list(session, url, "pages", {})
+    except Exception:  # noqa: BLE001 - some sites expose no pages endpoint
+        pages = []
+    return _wp_list(session, url, "posts", {}) + pages
 
 
 def fetch_wp_series(session: Session, url: str, jobs: int) -> Part:
@@ -655,13 +688,13 @@ def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
         for a in index.find_all("a", href=True):
             u = urljoin(url, a["href"])
             p = urlparse(u)
-            if p.netloc != base.netloc or not wanted(p.path):
+            if p.netloc != base.netloc or any(x in p.path for x in ("/wp-admin", "/wp-login", "/feed", "/comments")):
                 continue
-            if "/page/" in p.path and not path_re:
+            if "/page/" in p.path:
                 if u not in seen:
                     seen.add(u)
                     pagers.append(u)
-            elif p.path not in seen:
+            elif wanted(p.path) and p.path not in seen:
                 seen.add(p.path)
                 links.append(u)
     # WordPress sitemaps list every post even when archives paginate away.
