@@ -166,7 +166,9 @@ def resolve(arg: str) -> tuple[str, str]:
     #   wpseries:<url> every post whose slug starts with this one's prefix
     #                  (e.g. wpseries:https://alexanderwales.com/the-metropolitan-man-1/)
     #   ffnet:<url>    a FanFiction.Net story (all chapters)
-    for prefix, kind in (("wpseries:", "wp-series"), ("wpsite:", "wp-site"), ("wp:", "wp-post"), ("ffnet:", "ffnet")):
+    for prefix, kind in (("wpseries:", "wp-series"), ("wpsite:", "wp-site"), ("wp:", "wp-post"),
+                         ("ffnet:", "ffnet"), ("htmlcat:", "html-cat"), ("html:", "html")):
+        # htmlcat keeps any #/path/ filter on the URL
         if arg.startswith(prefix):
             return kind, arg[len(prefix):]
     u = urlparse(arg if "://" in arg else "https://" + arg)
@@ -448,6 +450,18 @@ def wp_posts_api(url: str) -> str:
     return f"{u.scheme}://{u.netloc}/wp-json/wp/v2/posts"
 
 
+def _wp_site_name(session: Session, url: str) -> str:
+    """The site's own title from the WordPress REST root (e.g. the blog name)."""
+    u = urlparse(url)
+    host = u.netloc[4:] if u.netloc.startswith("www.") else u.netloc
+    root = (f"https://public-api.wordpress.com/wp/v2/sites/{host}"
+            if host.endswith(".wordpress.com") else f"{u.scheme}://{u.netloc}/wp-json")
+    try:
+        return strip_tags(session.request("GET", root).json().get("name") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def wp_query_posts(session: Session, url: str, params: dict) -> list:
     """All posts matching params, following pagination."""
     api = wp_posts_api(url)
@@ -534,7 +548,12 @@ def fetch_wp_series(session: Session, url: str, jobs: int) -> Part:
     host = urlparse(url).netloc
     site = host[4:] if host.startswith("www.") else host
     first_title = strip_tags(numbered[0][1].get("title", {}).get("rendered") or "")
-    title = re.sub(r"[-– ]?\d+$", "", first_title).strip() or base.strip("/").replace("-", " ").title()
+    title = re.sub(r"[,\s–-]+ch(?:apter)?\.?\s*\d+$", "", first_title, flags=re.I)
+    title = re.sub(r"[,\s–-]+\d+$", "", title).strip(" ,-–:")
+    if not title or title.lower().rstrip("s") == "chapter":
+        title = base.strip("/").replace("-", " ").title()
+    if title.lower().rstrip("s") in ("chapter", ""):
+        title = _wp_site_name(session, url) or site
     posts = [wp_post(p, p.get("link") or url) for _, p in numbered]
     print(f"{title}: {len(posts)} chapters")
     return Part(uid=f"wp-{site}-{base.strip('/')}", url=url, site=site, title=title,
@@ -551,7 +570,7 @@ def fetch_wp_site(session: Session, url: str) -> Part:
     if not posts:
         raise RuntimeError(f"no posts found at {url}")
     print(f"{site}: {len(posts)} posts")
-    return Part(uid=f"wp-{site}", url=url, site=site, title=site,
+    return Part(uid=f"wp-{site}", url=url, site=site, title=_wp_site_name(session, url) or site,
                 author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
 
 
@@ -587,6 +606,99 @@ def fetch_ffnet(session: Session, url: str, jobs: int) -> Part:
                 author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
 
 
+def fetch_html(session: Session, url: str) -> Part:
+    """A single arbitrary HTML page (Ghost blogs, static sites, ...)."""
+    soup = page(session, url)
+    body = (soup.select_one("article") or soup.select_one("main")
+            or soup.select_one(".post-content") or soup.select_one(".entry-content")
+            or soup.select_one(".single-essay__main-content") or soup.body)
+    if body is None:
+        raise RuntimeError("no content found; is this a post page?")
+    og_title = soup.find("meta", property="og:title")
+    h1 = soup.select_one("h1.article-title") or soup.select_one("h1")
+    title = (strip_tags(h1.get_text()) if h1 else "") or (
+        strip_tags(og_title.get("content", "") if og_title else "")) or (
+        soup.title.get_text(strip=True) if soup.title else url)
+    author_meta = soup.find("meta", attrs={"name": "author"})
+    author = author_meta.get("content", "").strip() if author_meta else "Unknown"
+    post = Post(title=title, authors=[author or "Unknown"], date=url_date(url),
+                html=body.decode_contents(), url=url)
+    return single(post, urlparse(url).netloc, og_image(soup))
+
+
+def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
+    """An index page (e.g. a WordPress category archive with the REST API
+    disabled): every link under the same path prefix becomes a chapter.
+    Append #/path/ to the URL to choose a different link prefix than the
+    page's own path (e.g. htmlcat:https://example.com/#/series/)."""
+    url, _, path_filter = ref.partition("#")
+    base = urlparse(url)
+    if path_filter.startswith("re:"):
+        path_re = re.compile(path_filter[3:])
+        base_path = base.path if base.path.endswith("/") else base.path + "/"
+    else:
+        path_re = None
+        base_path = (path_filter if path_filter.startswith("/") else base.path)
+        base_path = base_path if base_path.endswith("/") else base_path + "/"
+
+    def wanted(p: str) -> bool:
+        if path_re:
+            return bool(path_re.search(p))
+        return p.startswith(base_path) and p != base_path
+    links, seen, pagers = [], set(), [url]
+    # Follow pagination (/page/2/, ...) of the index page itself.
+    while pagers:
+        try:
+            index = page(session, pagers.pop())
+        except Exception:  # noqa: BLE001 - a dead pagination link must not fail the book
+            continue
+        for a in index.find_all("a", href=True):
+            u = urljoin(url, a["href"])
+            p = urlparse(u)
+            if p.netloc != base.netloc or not wanted(p.path):
+                continue
+            if "/page/" in p.path and not path_re:
+                if u not in seen:
+                    seen.add(u)
+                    pagers.append(u)
+            elif p.path not in seen:
+                seen.add(p.path)
+                links.append(u)
+    # WordPress sitemaps list every post even when archives paginate away.
+    for sm in (f"{base.scheme}://{base.netloc}/sitemap.xml", f"{base.scheme}://{base.netloc}/wp-sitemap.xml"):
+        try:
+            xml = session.request("GET", sm).text
+        except Exception:  # noqa: BLE001 - sitemap is best-effort
+            continue
+        for loc in re.findall(r"<loc>([^<]+)</loc>", xml):
+            p = urlparse(loc)
+            if p.netloc == base.netloc and wanted(p.path) and p.path not in seen:
+                seen.add(p.path)
+                links.append(loc)
+    if not links:
+        raise RuntimeError(f"no chapter links found under {base_path} at {url}")
+    soup = page(session, url)
+
+    def get(u: str) -> Post:
+        s = page(session, u)
+        body = (s.select_one("article") or s.select_one("main") or s.select_one(".entry-content")
+                or s.select_one(".single-essay__main-content") or s.body)
+        og = s.find("meta", property="og:title")
+        title = strip_tags(og.get("content", "") if og else "") or (s.title.get_text(strip=True) if s.title else u)
+        am = s.find("meta", attrs={"name": "author"})
+        return Post(title=title, authors=[am.get("content", "").strip() or "Unknown"] if am else ["Unknown"],
+                    date=url_date(u), html=body.decode_contents() if body else "", url=u)
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        posts = list(pool.map(get, links))
+    og = soup.find("meta", property="og:title")
+    title = (base_path.strip("/").replace("-", " ").title() if path_filter
+             else strip_tags(og.get("content", "") if og else "")) or base_path.strip("/").replace("-", " ").title()
+    print(f"{title}: {len(posts)} chapters")
+    return Part(uid=f"html-{base.netloc}{base_path}", url=url, site=base.netloc, title=title,
+                author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
+
+
 def fetch(session: Session, kind: str, ref: str, jobs: int) -> Part | None:
     if kind == "lw-sequence":
         return fetch_sequence(session, ref, jobs)
@@ -600,6 +712,10 @@ def fetch(session: Session, kind: str, ref: str, jobs: int) -> Part | None:
         return fetch_ffnet(session, ref, jobs)
     if kind == "wp-post":
         return fetch_wp_post(session, ref)
+    if kind == "html":
+        return fetch_html(session, ref)
+    if kind == "html-cat":
+        return fetch_html_cat(session, ref, jobs)
     return {"substack": fetch_substack, "ssc": fetch_ssc, "carlsmith": fetch_carlsmith}[kind](session, ref)
 
 
@@ -720,7 +836,7 @@ def main(argv: list[str] | None = None) -> int:
                          "custom domains like astralcodexten.com), slatestarcodex.com or joecarlsmith.com post, "
                          "WordPress post (hpmor.com, alexanderwales.com, *.wordpress.com, or wp:<url>), "
                          "wpseries:<url> for a whole numbered series, wpsite:<url> for a whole blog, "
-                         "ffnet:<url> for a fanfiction.net story")
+                         "ffnet:<url> for a fanfiction.net story, html:<url> for any other web page")
     ap.add_argument("--from-html", type=Path, action="append", default=[], metavar="FILE",
                     help="also build every sequence linked from a saved HTML page (repeatable)")
     ap.add_argument("-o", "--output", type=Path, default=Path("."), help="output directory (default: .)")

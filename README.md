@@ -10,6 +10,9 @@ Build EPUB ebooks for reading offline on an e-reader from:
 - WordPress sites — hpmor.com, alexanderwales.com, any `*.wordpress.com` blog, and any other
   WordPress site via the `wp:` prefix — through the WordPress REST API
 - FanFiction.Net stories (all chapters) via the `ffnet:` prefix
+- Any other web page via `html:URL`, and a whole linked series (e.g. a WordPress category
+  archive with the REST API disabled) via `htmlcat:INDEX_URL` — append `#/path/` or
+  `#re:/\d{4}/` to choose which links count as chapters
 
 It downloads the images in parallel and writes one EPUB per sequence or post with a cover, a
 nested table of contents, a byline and a source link on every chapter. Footnote links jump within
@@ -46,6 +49,8 @@ Options:
 | `wpseries:URL` | A whole numbered WordPress series as one book, e.g. `wpseries:https://alexanderwales.com/the-metropolitan-man-1/` (every `the-metropolitan-man-<n>` post) or `wpseries:https://www.hpmor.com/chapter/1/` (all 122 chapters) |
 | `wpsite:URL` | A whole WordPress blog as one book, posts in date order, e.g. `wpsite:https://parahuman.wordpress.com/` (Worm) |
 | `wp:URL` | A single post on any WordPress site, even one not in the built-in list |
+| `html:URL` | Any other single web page (Ghost blogs, static sites, ...) |
+| `htmlcat:URL` | Every page linked under the index URL's path prefix, as one book; `#/prefix/` or `#re:...` overrides the prefix |
 | `--from-html FILE` | Also build every sequence linked from a saved HTML page, e.g. the [Library](https://www.lesswrong.com/library). Repeatable |
 | `-o, --output DIR` | Where to write the books (default: current directory) |
 | `-j, --jobs N` | Parallel downloads (default: 4). Keep it low; LessWrong rate-limits |
