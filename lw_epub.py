@@ -1,9 +1,10 @@
 """Build EPUB ebooks from LessWrong sequences and posts, Substack posts, Slate
-Star Codex and joecarlsmith.com.
+Star Codex, joecarlsmith.com, WordPress sites (hpmor.com, alexanderwales.com,
+*.wordpress.com, ...) and FanFiction.Net stories.
 
 A rewrite of bartbussmann/lesswrong_ebook_library (MIT). Instead of driving a
 headless Chrome per post, it asks the LessWrong and Substack APIs for post
-HTML, reads the other two sites' pages directly, then fetches images in
+HTML, reads the other sites' pages directly, then fetches images in
 parallel.
 """
 
@@ -27,12 +28,26 @@ import requests
 from bs4 import BeautifulSoup
 from ebooklib import epub
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 API = "https://www.lesswrong.com/graphql"
 SITE = "https://www.lesswrong.com"
 CLOUDINARY = "https://res.cloudinary.com/lesswrong-2-0/image/upload/"
 USER_AGENT = f"lw-epub/{__version__} (+https://github.com/float3/lw-epub)"
+
+# Self-hosted WordPress sites that are fetched through /wp-json (any other
+# WordPress site can be named with the wp:/wpseries: URL prefixes).
+WP_HOSTS = {
+    "hpmor.com",
+    "alexanderwales.com",
+    "parahuman.wordpress.com",
+}
+# FanFiction.Net refuses plain bot user agents.
+FF_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml",
+}
 
 # Formats most e-readers display. Anything else is converted to PNG if Pillow
 # is installed, or left as a remote link if not.
@@ -146,6 +161,14 @@ def resolve(arg: str) -> tuple[str, str]:
     """Work out what kind of source an argument is: (kind, id or URL)."""
     if re.fullmatch(r"[A-Za-z0-9]+", arg):
         return "lw-sequence", arg
+    # Explicit prefixes for sites the URL alone does not identify:
+    #   wp:<url>       a WordPress post on any WordPress site
+    #   wpseries:<url> every post whose slug starts with this one's prefix
+    #                  (e.g. wpseries:https://alexanderwales.com/the-metropolitan-man-1/)
+    #   ffnet:<url>    a FanFiction.Net story (all chapters)
+    for prefix, kind in (("wpseries:", "wp-series"), ("wpsite:", "wp-site"), ("wp:", "wp-post"), ("ffnet:", "ffnet")):
+        if arg.startswith(prefix):
+            return kind, arg[len(prefix):]
     u = urlparse(arg if "://" in arg else "https://" + arg)
     host = u.netloc.lower()
     host = host[4:] if host.startswith("www.") else host
@@ -168,9 +191,17 @@ def resolve(arg: str) -> tuple[str, str]:
         # Substack publications on their own domain (astralcodexten.com &c)
         # use the same /p/<slug> paths and API as *.substack.com.
         return "substack", f"{u.scheme}://{u.netloc}{path}"
+    elif host.endswith(".wordpress.com") or host in WP_HOSTS:
+        # WordPress.com blogs and the known self-hosted WordPress sites
+        # (hpmor.com, alexanderwales.com, ...). Any other WordPress site can
+        # be named with the wp: prefix.
+        return "wp-post", u.geturl()
+    elif host == "fanfiction.net" and re.match(r"/s/\d+/", path):
+        return "ffnet", u.geturl()
     raise ValueError(
         f"not a supported URL: {arg} (LessWrong sequence or post, Substack post, "
-        "slatestarcodex.com or joecarlsmith.com post)"
+        "slatestarcodex.com or joecarlsmith.com post, WordPress post, fanfiction.net story; "
+        "use wp:/wpseries:/ffnet: prefixes for other sites)"
     )
 
 
@@ -404,11 +435,171 @@ def fetch_carlsmith(session: Session, url: str) -> Part:
     return single(post, "joecarlsmith.com", og_image(soup))
 
 
+def strip_tags(s: str) -> str:
+    return BeautifulSoup(s or "", "html.parser").get_text(strip=True)
+
+
+def wp_posts_api(url: str) -> str:
+    """REST endpoint listing posts for a WordPress site (wp.com or self-hosted)."""
+    u = urlparse(url)
+    host = u.netloc[4:] if u.netloc.startswith("www.") else u.netloc
+    if host.endswith(".wordpress.com"):
+        return f"https://public-api.wordpress.com/wp/v2/sites/{host}/posts"
+    return f"{u.scheme}://{u.netloc}/wp-json/wp/v2/posts"
+
+
+def wp_query_posts(session: Session, url: str, params: dict) -> list:
+    """All posts matching params, following pagination."""
+    api = wp_posts_api(url)
+    params = {**params, "per_page": 100, "_embed": "author"}
+    out, page = [], 1
+    while True:
+        d = session.request("GET", api, params={**params, "page": page}).json()
+        if not isinstance(d, list) or not d:
+            break
+        out.extend(d)
+        if len(d) < 100:
+            break
+        page += 1
+    return out
+
+
+def wp_post(post: dict, url: str) -> Post:
+    authors = [a.get("name") for a in post.get("_embedded", {}).get("author", []) if a.get("name")]
+    return Post(
+        title=strip_tags(post.get("title", {}).get("rendered") or url),
+        authors=authors or ["Unknown"],
+        date=(post.get("date") or "")[:10],
+        html=post.get("content", {}).get("rendered") or "",
+        url=post.get("link") or url,
+    )
+
+
+def fetch_wp_post(session: Session, url: str) -> Part:
+    slug = urlparse(url).path.strip("/").split("/")[-1]
+    hits = wp_query_posts(session, url, {"slug": slug})
+    if not hits:  # chapters of some sites (e.g. hpmor.com) are pages, not posts
+        api = wp_posts_api(url).replace("/posts", "/pages")
+        hits = session.request("GET", api, params={"slug": slug, "_embed": "author"}).json()
+    if not hits:
+        raise RuntimeError(f"no WordPress post with slug {slug!r} at {url}")
+    p = wp_post(hits[0], url)
+    host = urlparse(url).netloc
+    try:
+        cover = og_image(page(session, url))
+    except Exception:  # noqa: BLE001 - a missing cover must not fail the book
+        cover = None
+    return single(p, host, cover)
+
+
+def _wp_path_key(path: str) -> tuple[str, int] | None:
+    """Split a post path like /chapter/1 or /the-metropolitan-man-1 into the
+    series prefix and the chapter number."""
+    m = re.fullmatch(r"(.+?)(\d+)", path.strip("/"))
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def _wp_all(session: Session, url: str) -> list:
+    """Every post and page of a WordPress site, following pagination."""
+    out = list(wp_query_posts(session, url, {}))
+    api = wp_posts_api(url).replace("/posts", "/pages")
+    page_no = 1
+    while True:
+        d = session.request("GET", api, params={"per_page": 100, "page": page_no, "_embed": "author"}).json()
+        if not isinstance(d, list) or not d:
+            break
+        out.extend(d)
+        if len(d) < 100:
+            break
+        page_no += 1
+    return out
+
+
+def fetch_wp_series(session: Session, url: str, jobs: int) -> Part:
+    """Every post whose path is <prefix><number>, in numeric order: one book
+    per chaptered work (Metropolitan Man, HPMOR chapters, ...)."""
+    key = _wp_path_key(urlparse(url).path)
+    if not key:
+        raise ValueError(f"not a numbered series post: {url} (path must end in a number)")
+    base = key[0]
+    numbered = []
+    for p in _wp_all(session, url):
+        link = p.get("link") or ""
+        k = _wp_path_key(urlparse(link).path) if link else None
+        if k and k[0] == base:
+            numbered.append((k[1], p))
+    if not numbered:
+        raise RuntimeError(f"no posts with path prefix {base!r}<n> at {url}")
+    numbered.sort(key=lambda t: t[0])
+    host = urlparse(url).netloc
+    site = host[4:] if host.startswith("www.") else host
+    first_title = strip_tags(numbered[0][1].get("title", {}).get("rendered") or "")
+    title = re.sub(r"[-– ]?\d+$", "", first_title).strip() or base.strip("/").replace("-", " ").title()
+    posts = [wp_post(p, p.get("link") or url) for _, p in numbered]
+    print(f"{title}: {len(posts)} chapters")
+    return Part(uid=f"wp-{site}-{base.strip('/')}", url=url, site=site, title=title,
+                author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
+
+
+def fetch_wp_site(session: Session, url: str) -> Part:
+    """A whole WordPress blog as one book, posts in date order (e.g. Worm on
+    parahuman.wordpress.com)."""
+    host = urlparse(url).netloc
+    site = host[4:] if host.startswith("www.") else host
+    items = sorted(_wp_all(session, url), key=lambda p: p.get("date") or "")
+    posts = [wp_post(p, p.get("link") or url) for p in items]
+    if not posts:
+        raise RuntimeError(f"no posts found at {url}")
+    print(f"{site}: {len(posts)} posts")
+    return Part(uid=f"wp-{site}", url=url, site=site, title=site,
+                author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
+
+
+def fetch_ffnet(session: Session, url: str, jobs: int) -> Part:
+    """A FanFiction.Net story: the story page lists every chapter."""
+    u = urlparse(url)
+    m = re.match(r"/s/(\d+)/", u.path)
+    sid = m.group(1)
+    r = session.request("GET", url, headers=FF_HEADERS)
+    soup = BeautifulSoup(r.text, "html.parser")
+    title = strip_tags((soup.find("meta", property="og:title") or {}).get("content", "")) or f"FFNet story {sid}"
+    title = re.sub(r"\s*Chapter\s+\d+.*$", "", title).strip(" -") or title
+    author = soup.select_one('a[href^="/u/"]')
+    chapters = sorted({int(n) for n in re.findall(rf"/s/{sid}/(\d+)/", r.text)})
+    if not chapters:
+        chapters = [1]
+
+    def get_chapter(n: int) -> Post:
+        ch_url = f"https://www.fanfiction.net/s/{sid}/{n}/"
+        s = BeautifulSoup(session.request("GET", ch_url, headers=FF_HEADERS).text, "html.parser")
+        body = s.select_one("#storytext")
+        if body is None:
+            raise RuntimeError(f"no story text in chapter {n} of {sid}")
+        ch_title = strip_tags((s.find("meta", property="og:title") or {}).get("content", ""))
+        ch_title = ch_title or f"Chapter {n}"
+        return Post(title=ch_title, authors=[author.get_text(strip=True) if author else "Unknown"],
+                    date="", html=body.decode_contents(), url=ch_url)
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        posts = list(pool.map(get_chapter, chapters))
+    print(f"{title} by {posts[0].authors[0]}: {len(posts)} chapters")
+    return Part(uid=f"ffnet-{sid}", url=url, site="FanFiction.Net", title=title,
+                author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
+
+
 def fetch(session: Session, kind: str, ref: str, jobs: int) -> Part | None:
     if kind == "lw-sequence":
         return fetch_sequence(session, ref, jobs)
     if kind == "lw-post":
         return fetch_lw_post(session, ref)
+    if kind == "wp-series":
+        return fetch_wp_series(session, ref, jobs)
+    if kind == "wp-site":
+        return fetch_wp_site(session, ref)
+    if kind == "ffnet":
+        return fetch_ffnet(session, ref, jobs)
+    if kind == "wp-post":
+        return fetch_wp_post(session, ref)
     return {"substack": fetch_substack, "ssc": fetch_ssc, "carlsmith": fetch_carlsmith}[kind](session, ref)
 
 
@@ -522,11 +713,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="lw-epub",
         description="Build EPUB ebooks from LessWrong sequences and posts, Substack posts, "
-                    "Slate Star Codex and joecarlsmith.com.",
+                    "Slate Star Codex, joecarlsmith.com, WordPress sites and FanFiction.Net stories.",
     )
     ap.add_argument("sources", nargs="*", metavar="URL",
                     help="LessWrong sequence (or bare sequence id) or post, Substack post (including "
-                         "custom domains like astralcodexten.com), slatestarcodex.com or joecarlsmith.com post")
+                         "custom domains like astralcodexten.com), slatestarcodex.com or joecarlsmith.com post, "
+                         "WordPress post (hpmor.com, alexanderwales.com, *.wordpress.com, or wp:<url>), "
+                         "wpseries:<url> for a whole numbered series, wpsite:<url> for a whole blog, "
+                         "ffnet:<url> for a fanfiction.net story")
     ap.add_argument("--from-html", type=Path, action="append", default=[], metavar="FILE",
                     help="also build every sequence linked from a saved HTML page (repeatable)")
     ap.add_argument("-o", "--output", type=Path, default=Path("."), help="output directory (default: .)")

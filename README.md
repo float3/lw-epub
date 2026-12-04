@@ -7,6 +7,9 @@ Build EPUB ebooks for reading offline on an e-reader from:
   [Astral Codex Ten](https://www.astralcodexten.com)
 - [Slate Star Codex](https://slatestarcodex.com) posts
 - [Joe Carlsmith](https://joecarlsmith.com) essays
+- WordPress sites — hpmor.com, alexanderwales.com, any `*.wordpress.com` blog, and any other
+  WordPress site via the `wp:` prefix — through the WordPress REST API
+- FanFiction.Net stories (all chapters) via the `ffnet:` prefix
 
 It downloads the images in parallel and writes one EPUB per sequence or post with a cover, a
 nested table of contents, a byline and a source link on every chapter. Footnote links jump within
@@ -39,7 +42,10 @@ Options:
 
 | Option | What it does |
 |---|---|
-| `URL ...` | LessWrong sequence (`/s/<id>`, or a bare id) or post (`/posts/<id>`); Substack post (`/p/<slug>` on any Substack domain, or `open.substack.com/pub/<name>/p/<slug>`); slatestarcodex.com or joecarlsmith.com post |
+| `URL ...` | LessWrong sequence (`/s/<id>`, or a bare id) or post (`/posts/<id>`); Substack post (`/p/<slug>` on any Substack domain, or `open.substack.com/pub/<name>/p/<slug>`); slatestarcodex.com or joecarlsmith.com post; WordPress post (hpmor.com, alexanderwales.com, `*.wordpress.com`); `ffnet:<fanfiction.net story URL>` for all chapters of a story |
+| `wpseries:URL` | A whole numbered WordPress series as one book, e.g. `wpseries:https://alexanderwales.com/the-metropolitan-man-1/` (every `the-metropolitan-man-<n>` post) or `wpseries:https://www.hpmor.com/chapter/1/` (all 122 chapters) |
+| `wpsite:URL` | A whole WordPress blog as one book, posts in date order, e.g. `wpsite:https://parahuman.wordpress.com/` (Worm) |
+| `wp:URL` | A single post on any WordPress site, even one not in the built-in list |
 | `--from-html FILE` | Also build every sequence linked from a saved HTML page, e.g. the [Library](https://www.lesswrong.com/library). Repeatable |
 | `-o, --output DIR` | Where to write the books (default: current directory) |
 | `-j, --jobs N` | Parallel downloads (default: 4). Keep it low; LessWrong rate-limits |
