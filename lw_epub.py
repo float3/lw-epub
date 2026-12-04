@@ -229,7 +229,8 @@ def resolve(arg: str) -> tuple[str, str]:
     #                  (e.g. wpseries:https://alexanderwales.com/the-metropolitan-man-1/)
     #   ffnet:<url>    a FanFiction.Net story (all chapters)
     for prefix, kind in (("wpseries:", "wp-series"), ("wpsite:", "wp-site"), ("wp:", "wp-post"),
-                         ("ffnet:", "ffnet"), ("htmlcat:", "html-cat"), ("html:", "html")):
+                         ("ffnet:", "ffnet"), ("htmlcat:", "html-cat"), ("html:", "html"),
+                         ("dir:", "dir")):
         # htmlcat keeps any #/path/ filter on the URL
         if arg.startswith(prefix):
             return kind, arg[len(prefix):]
@@ -837,6 +838,34 @@ def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
                 author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
 
 
+def fetch_dir(ref: str, source_url: str = "") -> Part:
+    """A folder of chapter HTML files, in filename order, as one book (e.g. a
+    folder of saved Royal Road chapters). A '*- complete.html' single-file
+    version is skipped when per-chapter files are present."""
+    d = Path(ref)
+    if not d.is_dir():
+        raise RuntimeError(f"not a directory: {ref}")
+    files = [p for p in sorted(d.glob("*.htm*")) if "complete" not in p.name.lower()]
+    if not files:
+        big = next(d.glob("*complete*.htm*"), None)
+        if big is None:
+            raise RuntimeError(f"no .html chapter files in {d}")
+        files = [big]
+    posts = []
+    for f in files:
+        soup = BeautifulSoup(f.read_text(encoding="utf-8", errors="replace"), "html.parser")
+        body = (soup.select_one(".chapter-content") or soup.select_one("main")
+                or soup.select_one("article") or soup.body or soup)
+        h1 = soup.select_one("h1.chapter") or soup.select_one("h1") or soup.select_one("title")
+        title = h1.get_text(strip=True) if h1 else f.stem
+        posts.append(Post(title=title, authors=["Unknown"], date="",
+                          html=body.decode_contents(), url=source_url or f.name))
+    title = d.name
+    print(f"{title}: {len(posts)} chapters")
+    return Part(uid=f"dir-{slugify(title)}", url=source_url or str(d), site="local",
+                title=title, author="Unknown", posts=posts, sections=[None] * len(posts))
+
+
 def fetch(session: Session, kind: str, ref: str, jobs: int) -> Part | None:
     if kind == "lw-sequence":
         return fetch_sequence(session, ref, jobs)
@@ -854,6 +883,8 @@ def fetch(session: Session, kind: str, ref: str, jobs: int) -> Part | None:
         return fetch_html(session, ref)
     if kind == "html-cat":
         return fetch_html_cat(session, ref, jobs)
+    if kind == "dir":
+        return fetch_dir(ref)
     return {"substack": fetch_substack, "ssc": fetch_ssc, "carlsmith": fetch_carlsmith}[kind](session, ref)
 
 
@@ -974,7 +1005,8 @@ def main(argv: list[str] | None = None) -> int:
                          "custom domains like astralcodexten.com), slatestarcodex.com or joecarlsmith.com post, "
                          "WordPress post (hpmor.com, alexanderwales.com, *.wordpress.com, or wp:<url>), "
                          "wpseries:<url> for a whole numbered series, wpsite:<url> for a whole blog, "
-                         "ffnet:<url> for a fanfiction.net story, html:<url> for any other web page")
+                         "ffnet:<url> for a fanfiction.net story, html:<url> for any other web page, "
+                         "dir:<folder> for a folder of saved chapter .html files")
     ap.add_argument("--from-html", type=Path, action="append", default=[], metavar="FILE",
                     help="also build every sequence linked from a saved HTML page (repeatable)")
     ap.add_argument("-o", "--output", type=Path, default=Path("."), help="output directory (default: .)")

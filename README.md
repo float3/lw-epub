@@ -13,6 +13,7 @@ Build EPUB ebooks for reading offline on an e-reader from:
 - Any other web page via `html:URL`, and a whole linked series (e.g. a WordPress category
   archive with the REST API disabled) via `htmlcat:INDEX_URL` — append `#/path/` or
   `#re:/\d{4}/` to choose which links count as chapters
+- A folder of already-saved chapter HTML files (e.g. Royal Road transcripts) via `dir:FOLDER`
 
 It downloads the images in parallel and writes one EPUB per sequence or post with a cover, a
 nested table of contents, a byline and a source link on every chapter. Footnote links jump within
