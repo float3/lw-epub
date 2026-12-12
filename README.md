@@ -19,6 +19,13 @@ It downloads the images in parallel and writes one EPUB per sequence or post wit
 nested table of contents, a byline and a source link on every chapter. Footnote links jump within
 the book.
 
+An existing book is only rebuilt when its text actually changed: a rebuild that produces the same
+chapters is skipped, one that differs prints a warning and keeps the existing file (use `--force`
+to replace it, `--diff` to see what changed). Fetched "chapters" that turn out to have no readable
+text (a site's landing or redirect page listed in its sitemap next to the real chapter, a
+JavaScript-only shell) are skipped with a warning instead of ending up as empty chapters in the
+book.
+
 This is a rewrite of [bartbussmann/lesswrong_ebook_library](https://github.com/bartbussmann/lesswrong_ebook_library)
 (MIT). That script started a headless Chrome for every post and scraped the page, which was slow
 and broke when LessWrong changed its layout (authors came out as "Unknown"). This version uses the
@@ -56,7 +63,8 @@ Options:
 | `-o, --output DIR` | Where to write the books (default: current directory) |
 | `-j, --jobs N` | Parallel downloads (default: 4). Keep it low; LessWrong rate-limits |
 | `--delay SECONDS` | Pause before each request, to be gentler on the server |
-| `-f, --force` | Rebuild books that already exist |
+| `-f, --force` | Replace an existing book when the new build's content differs. Without it the existing book is kept and only a warning is printed |
+| `-d, --diff` | When an existing book differs from the new build, print a chapter-by-chapter text diff. Combine with `--force` to show the diff and replace |
 | `-c, --combine TITLE` | Put everything given into one book with this title, one section per sequence. Posts from any site can be mixed |
 | `-a, --author NAME` | Author shown on the book. Default: whoever wrote most of its posts, since sequences are often put together by a curator |
 

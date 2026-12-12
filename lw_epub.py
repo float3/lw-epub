@@ -11,6 +11,7 @@ parallel.
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import html
 import ipaddress
@@ -18,8 +19,10 @@ import io
 import re
 import socket
 import sys
+import textwrap
 import time
 import uuid
+import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -547,6 +550,41 @@ def strip_tags(s: str) -> str:
     return BeautifulSoup(s or "", "html.parser").get_text(strip=True)
 
 
+# A fetched "chapter" with less readable text than this is a site-furniture
+# page (a landing/redirect page, a JS-only shell, ...) rather than a chapter.
+MIN_CHAPTER_CHARS = 200
+
+
+def _warn_empty(url: str, text: str, kind: str = "chapter") -> None:
+    print(f"  warning: {url} looks like a {kind} with no text "
+          f"({len(text)} chars)", file=sys.stderr)
+
+
+def epub_texts(path: Path) -> list[str]:
+    """The readable text of each chapter of a written EPUB, in book order.
+    Builds are compared on this, not on raw bytes: an EPUB's zip entries and
+    package uuid differ between two builds of the same content."""
+    with zipfile.ZipFile(path) as z:
+        names = [n for n in z.namelist() if re.search(r"post-\d+\.xhtml$", n)]
+        return [BeautifulSoup(z.read(n), "html.parser").get_text()
+                for n in sorted(names)]
+
+
+def epub_diff(old: Path, new: Path) -> list[str]:
+    """A unified diff of the readable text of two EPUBs, chapter by chapter."""
+    a, b = epub_texts(old), epub_texts(new)
+    if len(a) != len(b):
+        a, b = a + [""] * (len(b) - len(a)), b + [""] * (len(a) - len(b))
+    out = []
+    for i, (x, y) in enumerate(zip(a, b), 1):
+        if x == y:
+            continue
+        out.append(f"--- chapter {i}\n+++ chapter {i}")
+        wrap = lambda t: textwrap.wrap(t, 78) or [""]
+        out.extend(difflib.unified_diff(wrap(x), wrap(y), lineterm=""))
+    return out
+
+
 def _wp_host(url: str) -> str:
     host = urlparse(url).netloc
     return host[4:] if host.startswith("www.") else host
@@ -753,6 +791,9 @@ def fetch_html(session: Session, url: str) -> Part:
             or soup.select_one(".single-essay__main-content") or soup.body)
     if body is None:
         raise RuntimeError("no content found; is this a post page?")
+    body_text = strip_tags(body.decode_contents())
+    if len(body_text) < MIN_CHAPTER_CHARS:
+        _warn_empty(url, body_text, "page")
     og_title = soup.find("meta", property="og:title")
     h1 = soup.select_one("h1.article-title") or soup.select_one("h1")
     title = (strip_tags(h1.get_text()) if h1 else "") or (
@@ -818,18 +859,27 @@ def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
         raise RuntimeError(f"no chapter links found under {base_path} at {url}")
     soup = page(session, url)
 
-    def get(u: str) -> Post:
+    def get(u: str) -> Post | None:
         s = page(session, u)
         body = (s.select_one("article") or s.select_one("main") or s.select_one(".entry-content")
                 or s.select_one(".single-essay__main-content") or s.body)
+        html_body = body.decode_contents() if body else ""
+        # Sitemaps and index pages link landing or JS-only pages next to real
+        # chapters (e.g. daystareld.com lists /hpmor-remix-1/ alongside
+        # /blog/hpmor-remix-1/); those would become empty chapters.
+        if len(strip_tags(html_body)) < MIN_CHAPTER_CHARS:
+            _warn_empty(u, strip_tags(html_body))
+            return None
         og = s.find("meta", property="og:title")
         title = strip_tags(og.get("content", "") if og else "") or (s.title.get_text(strip=True) if s.title else u)
         am = s.find("meta", attrs={"name": "author"})
         return Post(title=title, authors=[am.get("content", "").strip() or "Unknown"] if am else ["Unknown"],
-                    date=url_date(u), html=body.decode_contents() if body else "", url=u)
+                    date=url_date(u), html=html_body, url=u)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        posts = list(pool.map(get, links))
+        posts = [p for p in pool.map(get, links) if p]
+    if not posts:
+        raise RuntimeError(f"no readable chapters found under {base_path} at {url}")
     og = soup.find("meta", property="og:title")
     title = (base_path.strip("/").replace("-", " ").title() if path_filter
              else strip_tags(og.get("content", "") if og else "")) or base_path.strip("/").replace("-", " ").title()
@@ -889,9 +939,13 @@ def fetch(session: Session, kind: str, ref: str, jobs: int) -> Part | None:
 
 
 def write_book(session: Session, parts: list[Part], title: str, out: Path, jobs: int,
-               author: str | None = None) -> Path:
+               author: str | None = None, force: bool = False,
+               show_diff: bool = False) -> Path:
     """Write one EPUB. With one part it is a normal book; with several, each
-    sequence or post becomes an entry of the table of contents."""
+    sequence or post becomes an entry of the table of contents. An existing
+    file is only replaced when the new build's text differs and --force was
+    given; otherwise the existing book is kept (with a warning, and a diff
+    with --diff)."""
     combined = len(parts) > 1
     authors = [author] if author else list(dict.fromkeys(p.author for p in parts))
     book = epub.EpubBook()
@@ -988,6 +1042,21 @@ def write_book(session: Session, parts: list[Part], title: str, out: Path, jobs:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
     epub.write_epub(str(tmp), book)
+    if out.exists() and epub_texts(out) == epub_texts(tmp):
+        tmp.unlink()
+        print(f"  {out} exists with the same content, skipping")
+        return out
+    if out.exists():
+        print(f"warning: {out} exists with different content", file=sys.stderr)
+        if show_diff:
+            for line in epub_diff(out, tmp):
+                print(line)
+        if not force:
+            hint = "use --force to replace it" + ("" if show_diff
+                                                  else " and --diff to see the changes")
+            print(f"  keeping existing {out} ({hint})", file=sys.stderr)
+            tmp.unlink()
+            return out
     tmp.replace(out)
     images = sum(1 for i in image_urls.values() if i)
     print(f"  wrote {out} ({n} posts, {images} images)")
@@ -1012,7 +1081,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", type=Path, default=Path("."), help="output directory (default: .)")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="parallel downloads (default: 4)")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before each request (default: 0)")
-    ap.add_argument("-f", "--force", action="store_true", help="rebuild books that already exist")
+    ap.add_argument("-f", "--force", action="store_true",
+                    help="replace an existing book when the new build's content differs (without it, "
+                         "the existing book is kept and only a warning is printed)")
+    ap.add_argument("-d", "--diff", action="store_true",
+                    help="when an existing book's content differs from the new build, print a "
+                         "chapter-by-chapter text diff instead of overwriting (combine with --force "
+                         "to show the diff and replace)")
     ap.add_argument("-c", "--combine", metavar="TITLE",
                     help="put everything given into one book with this title, one section per sequence")
     ap.add_argument("-a", "--author", help="author shown on the book (default: whoever wrote most of its posts)")
@@ -1037,9 +1112,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.combine:
         out = args.output / f"{slugify(args.combine)}.epub"
-        if out.exists() and not args.force:
-            print(f"{out} exists, skipping (use --force to rebuild)")
-            return 0
         parts = []
         for kind, ref in sources:
             try:
@@ -1054,7 +1126,8 @@ def main(argv: list[str] | None = None) -> int:
             # One author for the whole book: whoever wrote the most posts in it.
             writers = Counter(post.authors[0] for part in parts for post in part.posts)
             args.author = writers.most_common(1)[0][0] if writers else None
-        write_book(session, parts, args.combine, out, jobs, args.author)
+        write_book(session, parts, args.combine, out, jobs, args.author,
+                    args.force, args.diff)
         return 0
 
     for kind, ref in sources:
@@ -1064,10 +1137,8 @@ def main(argv: list[str] | None = None) -> int:
                 failed += 1
                 continue
             out = args.output / f"{slugify(part.title)}.epub"
-            if out.exists() and not args.force:
-                print(f"  {out} exists, skipping (use --force to rebuild)")
-                continue
-            write_book(session, [part], part.title, out, jobs, args.author)
+            write_book(session, [part], part.title, out, jobs, args.author,
+                       args.force, args.diff)
         except Exception as e:  # noqa: BLE001 - keep going with the other books
             failed += 1
             print(f"{ref}: failed: {e}", file=sys.stderr)
