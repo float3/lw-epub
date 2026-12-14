@@ -67,6 +67,7 @@ Options:
 | `-d, --diff` | When an existing book differs from the new build, print a chapter-by-chapter text diff. Combine with `--force` to show the diff and replace |
 | `-c, --combine TITLE` | Put everything given into one book with this title, one section per sequence. Posts from any site can be mixed |
 | `-a, --author NAME` | Author shown on the book. Default: whoever wrote most of its posts, since sequences are often put together by a curator |
+| `-t, --title-author` | Name files `Title - Author.epub` instead of by slug. Existing books are recognised by file name, so use the same setting for a folder every time |
 
 For example, the 50 [Sequences Highlights](https://www.lesswrong.com/highlights) as one book:
 

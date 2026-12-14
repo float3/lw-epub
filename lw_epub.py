@@ -294,6 +294,19 @@ def slugify(title: str) -> str:
     return s or "untitled"
 
 
+def book_filename(title: str, author: str | None, title_author: bool) -> str:
+    """The file name of a book: a slug, or "Title - Author.epub" with the
+    characters that Windows and Android refuse replaced."""
+    if not title_author:
+        return f"{slugify(title)}.epub"
+    s = f"{title.strip()} - {author.strip()}" if author and author != "Unknown" else title
+    s = re.sub(r"[\u2018\u2019\u201c\u201d\"]", "'", s)
+    s = re.sub(r"\s*:\s+", " - ", s)
+    s = re.sub(r"[:/\\|]", "-", s)
+    s = re.sub(r"[?*<>\x00-\x1f]", "", s)
+    return f"{re.sub(r'\s+', ' ', s).strip(' .') or 'untitled'}.epub"
+
+
 def name(user: dict | None) -> str:
     return (user or {}).get("displayName") or "Unknown"
 
@@ -1135,6 +1148,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-c", "--combine", metavar="TITLE",
                     help="put everything given into one book with this title, one section per sequence")
     ap.add_argument("-a", "--author", help="author shown on the book (default: whoever wrote most of its posts)")
+    ap.add_argument("-t", "--title-author", action="store_true",
+                    help='name files "Title - Author.epub" instead of by slug')
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 
@@ -1155,7 +1170,6 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
 
     if args.combine:
-        out = args.output / f"{slugify(args.combine)}.epub"
         parts = []
         for kind, ref in sources:
             try:
@@ -1170,6 +1184,7 @@ def main(argv: list[str] | None = None) -> int:
             # One author for the whole book: whoever wrote the most posts in it.
             writers = Counter(post.authors[0] for part in parts for post in part.posts)
             args.author = writers.most_common(1)[0][0] if writers else None
+        out = args.output / book_filename(args.combine, args.author, args.title_author)
         write_book(session, parts, args.combine, out, jobs, args.author,
                     args.force, args.diff)
         return 0
@@ -1180,7 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
             if part is None:
                 failed += 1
                 continue
-            out = args.output / f"{slugify(part.title)}.epub"
+            out = args.output / book_filename(part.title, args.author or part.author, args.title_author)
             write_book(session, [part], part.title, out, jobs, args.author,
                        args.force, args.diff)
         except Exception as e:  # noqa: BLE001 - keep going with the other books
