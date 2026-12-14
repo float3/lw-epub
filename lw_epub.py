@@ -664,6 +664,10 @@ def wp_query_posts(session: Session, url: str, params: dict) -> list:
 
 def wp_post(post: dict, url: str) -> Post:
     authors = [a.get("name") for a in post.get("_embedded", {}).get("author", []) if a.get("name")]
+    # Some sites (alexanderwales.com) return an error object instead of the
+    # author in _embedded; the site name is the author there.
+    if not authors and isinstance(post.get("author"), str) and post["author"].strip():
+        authors = [post["author"]]
     return Post(
         title=strip_tags(post.get("title", {}).get("rendered") or url),
         authors=authors or ["Unknown"],
@@ -671,6 +675,16 @@ def wp_post(post: dict, url: str) -> Post:
         html=post.get("content", {}).get("rendered") or "",
         url=post.get("link") or url,
     )
+
+
+def _wp_author(session: Session, url: str, posts: list) -> str:
+    """The author of a WordPress book. Sites that hide author data in the
+    REST API (alexanderwales.com returns an error object for _embedded
+    author) fall back to the site's name, which there is the author."""
+    author = posts[0].authors[0]
+    if author != "Unknown":
+        return author
+    return _wp_site_name(session, url) or author
 
 
 def fetch_wp_post(session: Session, url: str) -> Part:
@@ -682,6 +696,7 @@ def fetch_wp_post(session: Session, url: str) -> Part:
     if not hits:
         raise RuntimeError(f"no WordPress post with slug {slug!r} at {url}")
     p = wp_post(hits[0], url)
+    p.authors = [_wp_author(session, url, [p])]
     host = urlparse(url).netloc
     try:
         cover = og_image(page(session, url))
@@ -734,7 +749,7 @@ def fetch_wp_series(session: Session, url: str, jobs: int) -> Part:
     posts = [wp_post(p, p.get("link") or url) for _, p in numbered]
     print(f"{title}: {len(posts)} chapters")
     return Part(uid=f"wp-{site}-{base.strip('/')}", url=url, site=site, title=title,
-                author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
+                author=_wp_author(session, url, posts), posts=posts, sections=[None] * len(posts))
 
 
 def fetch_wp_site(session: Session, url: str) -> Part:
@@ -748,7 +763,7 @@ def fetch_wp_site(session: Session, url: str) -> Part:
         raise RuntimeError(f"no posts found at {url}")
     print(f"{site}: {len(posts)} posts")
     return Part(uid=f"wp-{site}", url=url, site=site, title=_wp_site_name(session, url) or site,
-                author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
+                author=_wp_author(session, url, posts), posts=posts, sections=[None] * len(posts))
 
 
 def fetch_ffnet(session: Session, url: str, jobs: int) -> Part:
@@ -881,8 +896,16 @@ def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
     if not posts:
         raise RuntimeError(f"no readable chapters found under {base_path} at {url}")
     og = soup.find("meta", property="og:title")
-    title = (base_path.strip("/").replace("-", " ").title() if path_filter
-             else strip_tags(og.get("content", "") if og else "")) or base_path.strip("/").replace("-", " ").title()
+    # Prefer the index page's own title (og:title, then <title> minus site
+    # name) over a path-derived one: a Blogger index page is
+    # /p/significant-digits.html, which would name the book "P/Significant
+    # Digits.Html".
+    title = (strip_tags(og.get("content", "")) if og else "")
+    if not title and soup.title:
+        title = re.sub(r"\s*[|\u00b7:]\s*[^|\u00b7:]+$", "",
+                       strip_tags(soup.title.get_text()), flags=re.UNICODE)
+    if not title:
+        title = base_path.strip("/").replace("-", " ").title()
     print(f"{title}: {len(posts)} chapters")
     return Part(uid=f"html-{base.netloc}{base_path}", url=url, site=base.netloc, title=title,
                 author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
