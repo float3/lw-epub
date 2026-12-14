@@ -304,7 +304,8 @@ def book_filename(title: str, author: str | None, title_author: bool) -> str:
     s = re.sub(r"\s*:\s+", " - ", s)
     s = re.sub(r"[:/\\|]", "-", s)
     s = re.sub(r"[?*<>\x00-\x1f]", "", s)
-    return f"{re.sub(r'\s+', ' ', s).strip(' .') or 'untitled'}.epub"
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return f"{s or 'untitled'}.epub"
 
 
 def name(user: dict | None) -> str:
