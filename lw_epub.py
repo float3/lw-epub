@@ -798,22 +798,42 @@ def fetch_ffnet(session: Session, url: str, jobs: int) -> Part:
                 author=posts[0].authors[0], posts=posts, sections=[None] * len(posts))
 
 
+def page_body(soup: BeautifulSoup):
+    """The element holding a page's text: the post content itself where the
+    theme marks it (so navigation, dates and tags stay out), else the article."""
+    for sel in ("article .entry-content", "article .article-content", "article .post-content"):
+        body = soup.select_one(sel)
+        if body and len(strip_tags(body.decode_contents())) >= MIN_CHAPTER_CHARS:
+            return body
+    return (soup.select_one("article") or soup.select_one("main")
+            or soup.select_one(".post-content") or soup.select_one(".entry-content")
+            or soup.select_one(".single-essay__main-content") or soup.body)
+
+
+def page_title(soup: BeautifulSoup, url: str) -> str:
+    """A page's own title. The first <h1> is often the site's name, so the
+    headings that belong to the post come first."""
+    for sel in ("h1.entry-title", "h1.article-title", "h1.post-title", "article h1"):
+        h1 = soup.select_one(sel)
+        if h1 and h1.get_text(strip=True):
+            return strip_tags(h1.get_text())
+    og = soup.find("meta", property="og:title")
+    h1 = soup.select_one("h1")
+    return (strip_tags(og.get("content", "") if og else "")
+            or (strip_tags(h1.get_text()) if h1 else "")
+            or (soup.title.get_text(strip=True) if soup.title else url))
+
+
 def fetch_html(session: Session, url: str) -> Part:
     """A single arbitrary HTML page (Ghost blogs, static sites, ...)."""
     soup = page(session, url)
-    body = (soup.select_one("article") or soup.select_one("main")
-            or soup.select_one(".post-content") or soup.select_one(".entry-content")
-            or soup.select_one(".single-essay__main-content") or soup.body)
+    body = page_body(soup)
     if body is None:
         raise RuntimeError("no content found; is this a post page?")
     body_text = strip_tags(body.decode_contents())
     if len(body_text) < MIN_CHAPTER_CHARS:
         _warn_empty(url, body_text, "page")
-    og_title = soup.find("meta", property="og:title")
-    h1 = soup.select_one("h1.article-title") or soup.select_one("h1")
-    title = (strip_tags(h1.get_text()) if h1 else "") or (
-        strip_tags(og_title.get("content", "") if og_title else "")) or (
-        soup.title.get_text(strip=True) if soup.title else url)
+    title = page_title(soup, url)
     author_meta = soup.find("meta", attrs={"name": "author"})
     author = author_meta.get("content", "").strip() if author_meta else "Unknown"
     post = Post(title=title, authors=[author or "Unknown"], date=url_date(url),
@@ -876,8 +896,7 @@ def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
 
     def get(u: str) -> Post | None:
         s = page(session, u)
-        body = (s.select_one("article") or s.select_one("main") or s.select_one(".entry-content")
-                or s.select_one(".single-essay__main-content") or s.body)
+        body = page_body(s)
         html_body = body.decode_contents() if body else ""
         # Sitemaps and index pages link landing or JS-only pages next to real
         # chapters (e.g. daystareld.com lists /hpmor-remix-1/ alongside
@@ -885,8 +904,7 @@ def fetch_html_cat(session: Session, ref: str, jobs: int) -> Part:
         if len(strip_tags(html_body)) < MIN_CHAPTER_CHARS:
             _warn_empty(u, strip_tags(html_body))
             return None
-        og = s.find("meta", property="og:title")
-        title = strip_tags(og.get("content", "") if og else "") or (s.title.get_text(strip=True) if s.title else u)
+        title = page_title(s, u)
         am = s.find("meta", attrs={"name": "author"})
         return Post(title=title, authors=[am.get("content", "").strip() or "Unknown"] if am else ["Unknown"],
                     date=url_date(u), html=html_body, url=u)
@@ -971,6 +989,8 @@ def write_book(session: Session, parts: list[Part], title: str, out: Path, jobs:
     with --diff)."""
     combined = len(parts) > 1
     authors = [author] if author else list(dict.fromkeys(p.author for p in parts))
+    if "Unknown" in authors:
+        print("  warning: no author found; pass -a AUTHOR", file=sys.stderr)
     book = epub.EpubBook()
     book.set_identifier("-".join(p.uid for p in parts))
     book.set_title(title)
@@ -1037,7 +1057,8 @@ def write_book(session: Session, parts: list[Part], title: str, out: Path, jobs:
                     img["src"] = im.file_name
                     for attr in ("srcset", "sizes", "data-src", "data-attrs"):
                         img.attrs.pop(attr, None)
-            byline = ", ".join(post.authors) + (f" · {post.date}" if post.date else "")
+            names = [author if author and a == "Unknown" else a for a in post.authors]
+            byline = ", ".join(names) + (f" · {post.date}" if post.date else "")
             ch = epub.EpubHtml(title=post.title, file_name=f"post-{n:03d}.xhtml", lang="en")
             ch.content = (
                 f"<h1 class='post-title'>{html.escape(post.title)}</h1>"
